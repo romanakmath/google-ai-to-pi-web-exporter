@@ -1,0 +1,13 @@
+# --- everything derived from your Google Takeout export is personal data: never commit it ---
+unpacked/
+out/
+out-pilot/
+manual/
+*.zip
+*.html
+*.jsonl
+*.log
+manifest*.csv
+.DS_Store
+__pycache__/
+*.pyc
