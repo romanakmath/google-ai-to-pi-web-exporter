@@ -21,7 +21,7 @@ One Pi session per AI Mode thread:
 | Markdown: headings, bold/italic, nested lists, tables, code blocks, blockquotes, links | Google's HTML |
 | `$…$` / `$$…$$` math, rendered by KaTeX in pi-web | reconstructed (see [Math](#math-reconstruction) below) |
 | Provenance entry (`custom` type `google-ai-mode.import`, not sent to the model) | source file hash, snapshot times, flags |
-| Timestamps | thread date from the export (per‑turn times are approximated: +1 s per turn) |
+| Timestamps | thread date from the export (JSON: exact to the ms; HTML: seconds, in your account's zone). Per‑turn times are approximated: +1 s per turn |
 
 Assistant messages are labelled `provider: google`, `model: gemini-ai-mode`, usage 0 — they are history, not
 model calls.
@@ -33,6 +33,10 @@ model calls.
   and may be missing later turns. There is no other official export that avoids this.
 - Per‑turn timestamps are not in the export (only the thread date).
 - Images, uploaded files and "thinking" sections are not part of the export.
+- Google strips its **citation chips** (`[1]`, `[2]`…) from exported answers. That is fine for citations, but a
+  math token that *looks* like a chip — e.g. `[0,1]` inside `\([0,1]\)` — is dropped too and leaves `()` behind.
+  The converter lists every such spot as **SUSPECTED HOLES**; repair the ones you care about in
+  `manual/patches.json` (see [Patches](#patches-known-holes)). Remains of chips (a stray " ." or "``") are cleaned.
 - A few LaTeX details are already lost in the export (`\;` became `;`, some `\right]`, some `\,`); the converter
   restores `\,` and `_` where it is unambiguous and validates every span with KaTeX — anything that would render
   as an error is kept as plain text instead.
@@ -65,7 +69,8 @@ AI Mode threads are **activity**, so they are under *My Activity*, not under the
 3. Search for **My Activity**, tick it.
 4. Click the button under it (**"All My Activity included"** / "N selected") and tick **only "AI Mode"**
    (formerly "Gemini Apps"). Untick everything else so the archive stays small.
-5. *Multiple formats*: **HTML** is what the converter reads (JSON is fine to add, it is ignored).
+5. *Multiple formats*: pick **JSON** (exact timestamps, nothing scraped). **HTML** works just as well — both
+   contain the same pre‑rendered HTML of the threads; the scripts prefer `MyActivity.json` when both exist.
 6. *Next step* → *Export once* → *Create export* → download the zip when the mail arrives.
 
 Keep the zip: it is your archive and the converter's input. It contains your complete conversation history and
@@ -138,13 +143,28 @@ bin/setup.sh            check Python/Node, install KaTeX for the math validation
 bin/unpack-takeout.sh   unzip a Takeout archive into unpacked/
 bin/export-pilot.sh     convert + import ONE thread (dry run first, asks before installing)
 bin/export-all.sh       convert + import ALL threads (dry run first, asks before installing)
-bin/ai-mode-to-pi.py    the converter (stdlib Python; deterministic output)
+bin/ai-mode-to-pi.py    the converter (stdlib Python; deterministic output; reads .json or .html Takeout files)
+patches.example.json    template for manual/patches.json (repairs for tokens Google dropped)
 bin/check-math.py       report about reconstructed math in a folder of sessions
 bin/katex-check.js      validates math spans with KaTeX (called by the converter)
 ```
 
 Dry‑run output (`out/`, `out-pilot/`) contains `manifest.csv` with one row per thread: title, turns, characters,
-math spans, snapshots merged, `capped_possibly_truncated`, `branch`, `problems`.
+math spans, snapshots merged, `capped_possibly_truncated`, `branch`, `suspected_holes`, `patches`, `problems`.
+
+### Patches (known holes)
+
+If `<takeout-dir>/manual/patches.json` exists, both export scripts apply it. Each entry replaces `old` with `new`
+in exactly one turn of the matching thread; the repair is recorded in the session's provenance entry:
+
+```json
+[{"thread": "a regex matching the thread's first question",
+  "old": "text as it appears in the converted thread, with the hole",
+  "new": "repaired text ($...$ for math)",
+  "note": "what Google dropped and how you verified it"}]
+```
+
+Compare the `SUSPECTED HOLES` contexts printed by the converter with the thread in Google AI Mode in the browser.
 
 ## How the import looks to Pi
 
@@ -173,6 +193,7 @@ plain `(t \ge \tau)` and *no* `$` delimiters at all, while pi‑web renders math
 - bracketed lines that balance and contain LaTeX were display math → `$$…$$`;
 - `_{…}` subscripts that Google turned into emphasis, and lost `\,` thin spaces, are restored;
 - `$` amounts in the text are escaped so remark‑math cannot pair them up;
+- prose that a removed citation chip wrapped into a `<code>` span is unwrapped, and chip remains (" ." / "``") removed;
 - every span is rendered with KaTeX (same version as pi‑web); failing spans are demoted to plain text.
 
 ## For maintainers: what the Takeout HTML looks like
@@ -192,7 +213,11 @@ Nov 24, 2026, 10:57:26 AM CET<br>
   prompt lists are compatible are merged (the longest wins), divergent ones become separate sessions;
 - entries without any pair ("Searched for …", plain text, no link) have no saved answer;
 - the response HTML uses `p, h1–h4, ul/ol/li, strong, em, code, pre, a, table, blockquote, hr` — no images;
-  links carry session‑bound tokens in their `href`s, which is one more reason the export must stay private.
+  links carry session‑bound tokens in their `href`s, which is one more reason the export must stay private;
+- citation chips are stripped from responses, but each chip leaves a backtick‑like toggle: text between two chips
+  can end up inside one `<code>` span and an unpaired chip leaves a literal "``";
+- the JSON export (`MyActivity.json`) is a list of records with `title`, `titleUrl`, `time` (ISO 8601, UTC, ms) and
+  `safeHtmlItem[].html` holding exactly the same rendered HTML (verified over 163 threads: identical).
 
 ## Troubleshooting
 
@@ -202,6 +227,7 @@ Nov 24, 2026, 10:57:26 AM CET<br>
 | `Takeout file not found` | Unpack the zip with `bin/unpack-takeout.sh` or pass `--takeout-dir`. |
 | `nothing matched '<regex>'` | Regex is matched against titles and text; try a shorter word. |
 | Math shows raw `(t \ge \tau)` in pi‑web | The thread was open in pi‑web before the import → restart pi‑web. |
+| `SUSPECTED HOLES` lists a `()` | A math token was dropped as a citation chip; check it in AI Mode and add a patch. |
 | A thread is shorter than in Google | Export truncated at the 100‑pair cap (`CAPPED@100` in the manifest). |
 | `WARNING: KaTeX not installed` | Run `bin/setup.sh` (math is then imported unvalidated). |
 

@@ -1,0 +1,8 @@
+[
+  {
+    "thread": "a regex matching the thread's first question",
+    "old": "exact text as it appears in the converted thread, with the hole",
+    "new": "repaired text (Markdown, $...$ for math)",
+    "note": "what Google dropped and how you verified it (optional)"
+  }
+]

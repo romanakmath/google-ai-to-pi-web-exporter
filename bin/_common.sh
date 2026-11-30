@@ -4,10 +4,14 @@
 # Common options (both scripts):
 #   --takeout-dir DIR   folder that contains unpacked/Takeout/...   (default: $TAKEOUT_DIR or ./google-takeout)
 #   --cwd DIR           project folder the sessions belong to in pi-web  (default: current directory)
-#   --tz ZONE           IANA time zone of the Takeout timestamps       (default: this machine's zone)
+#   --tz ZONE           IANA time zone of the Takeout timestamps       (default: this machine's zone; only
+#                       needed for the HTML export -- the JSON export has exact UTC timestamps)
 #   --yes               no interactive confirmation
 #   --restart           restart pi-web after installing (drops its in-memory copies of open threads)
 #   --include-empty     also import "Searched for ..." items that have no saved answer
+#
+# If <takeout-dir>/manual/patches.json exists it is applied (manual repairs for tokens Google dropped,
+# see patches.example.json in the repository).
 #
 # The Takeout export contains your complete conversation history and session tokens: never commit
 # unpacked/ or out*/ anywhere (the repo's .gitignore already excludes them).
@@ -37,21 +41,26 @@ common_args() {
   done
 }
 
-# bash array: the Takeout path contains spaces, so never word-split it
+# bash array: the Takeout path contains spaces, so never word-split it.
+# The JSON export is preferred (exact timestamps, nothing scraped); it holds the same rendered HTML as the .html file.
 converter_options() {
-  CONV_OPTS=(--src "$TAKEOUT_DIR/unpacked/Takeout/My Activity/AI Mode/MyActivity.html" --cwd "$CWD")
+  local base="$TAKEOUT_DIR/unpacked/Takeout/My Activity/AI Mode"
+  local src="$base/MyActivity.html"
+  if [ -f "$base/MyActivity.json" ]; then src="$base/MyActivity.json"; fi
+  CONV_OPTS=(--src "$src" --cwd "$CWD")
   if [ -n "$TZ_OPT" ]; then CONV_OPTS+=(--tz "$TZ_OPT"); fi
   if [ -n "$INCLUDE_EMPTY" ]; then CONV_OPTS+=("$INCLUDE_EMPTY"); fi
+  if [ -f "$TAKEOUT_DIR/manual/patches.json" ]; then CONV_OPTS+=(--patches "$TAKEOUT_DIR/manual/patches.json"); fi
   return 0
 }
 
 check_source() {
-  local src="$TAKEOUT_DIR/unpacked/Takeout/My Activity/AI Mode/MyActivity.html"
-  [ -f "$src" ] || {
-    echo "Takeout file not found: $src" >&2
+  local base="$TAKEOUT_DIR/unpacked/Takeout/My Activity/AI Mode"
+  if [ ! -f "$base/MyActivity.json" ] && [ ! -f "$base/MyActivity.html" ]; then
+    echo "Takeout file not found: $base/MyActivity.{json,html}" >&2
     echo "Run bin/unpack-takeout.sh <takeout.zip> first (or pass --takeout-dir DIR). See README.md section 1-2." >&2
     exit 1
-  }
+  fi
   command -v node >/dev/null || echo "WARNING: node not found -- KaTeX validation will be skipped (run bin/setup.sh)" >&2
 }
 

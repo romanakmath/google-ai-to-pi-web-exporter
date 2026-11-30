@@ -24,6 +24,7 @@ session ids (uuid5), so re-running never creates duplicates.
 """
 import argparse
 import csv
+import glob
 import hashlib
 import json
 import os
@@ -416,7 +417,7 @@ def _protect(text, extra=(), mark="\x00"):
         store.append(s)
         return f"{mark}{len(store) - 1}{mark}\n" if "\n" in s else f"{mark}{len(store) - 1}{mark}"
 
-    text = re.sub(r"(?ms)^(`{3,})[^\n]*\n.*?^\1[ \t]*$", lambda m: keep(m.group(0)), text)
+    text = re.sub(r"(?ms)^[ \t]*(`{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$", lambda m: keep(m.group(0)), text)  # also inside list items
     text = re.sub(r"(`+)[^`\n]+\1", lambda m: keep(m.group(0)), text)
     text = _LINK_URL.sub(lambda m: "](" + keep(m.group(1)) + ")", text)
     for pat in extra:
@@ -440,8 +441,19 @@ def restore_math(md):
     """Re-create $...$ / $$...$$ math from Google's delimiter-stripped export. Returns (markdown, number_of_spans)."""
     # inline code that only wraps \( ... \): `\(x\)` -> $x$;  long code spans wrapping prose with \( \) -> unwrapped
     md = re.sub(r"`\\\(([^`\n]+)\\\)`", r"$\1$", md)
-    md = re.sub(r"`([^`\n]*\\\([^`\n]*\\\)[^`\n]*)`",
-                lambda m: m.group(1).replace("\\(", "$").replace("\\)", "$") if len(m.group(1).split()) >= 3 else m.group(0), md)
+
+    def _unwrap_code(m):
+        c = m.group(1)
+        words = c.split()
+        has_delims = "\\(" in c and "\\)" in c
+        # Google strips citation chips ([n]) from the export but each chip toggles a backtick: the prose between
+        # two chips ends up inside one <code> span (single line, starts with '. ' or ends with a space).
+        spurious = c.startswith(". ") or (c.endswith(" ") and len(words) >= 3)
+        if (has_delims and len(words) >= 3) or spurious:
+            return c.strip().replace("\\(", "$").replace("\\)", "$")
+        return m.group(0)
+
+    md = re.sub(r"`([^`\n]+)`", _unwrap_code, md)
     # Google's internal linkifier turned e.g. \(\sigma/T\) into a link to sigma.corp.google.com -> back to math
     md = re.sub(r"\[(\\?[A-Za-z]+(?:/[^\]\s]*)?)\]\(https://[a-z.]*corp\.google\.com/[^)\s]*\)", r"$\1$", md)
     md, store = _protect(md)
@@ -455,7 +467,31 @@ def restore_math(md):
         n += k
     md = "\n\n".join(out)
     md = _MATH_SPAN.sub(_fix_math_inner, md)
-    return _unprotect(md, store), len(_MATH_SPAN.findall(md))
+    md = _unprotect(md, store)
+    md, k = _clean_chip_traces(md)
+    return md, len(_MATH_SPAN.findall(md))
+
+
+def _clean_chip_traces(md):
+    r"""Remains of citation chips that Google stripped from the export: a space before the next punctuation
+    ('occurred . In' -> 'occurred. In') and a literal '``' where the last chip of a paragraph sat.  Only outside
+    code and math (inside math ' , ' is a lost thin space, handled by _fix_math_inner)."""
+    store = []
+
+    def keep(m):
+        store.append(m.group(0))
+        return f"\x01{len(store) - 1}\x01"  # no newline handling here: the surrounding blank lines must survive
+
+    plain = re.sub(r"(?ms)^[ \t]*(`{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$|(`+)[^`\n]+\1|" + _MATH_SPAN.pattern, keep, md)
+    plain = plain.replace("``", "")
+    plain, k = re.subn(r"(?<=[^\s]) +([.,;:])(?=\s|$|[*_)])", r"\1", plain)
+    return re.sub(r"\x01(\d+)\x01", lambda m: store[int(m.group(1))], plain), k
+
+
+def find_holes(md):
+    """'()' or '( )' left in prose (outside code and math) = a token Google dropped (typically a citation chip like [0,1])."""
+    plain, store = _protect(md, extra=[_MATH_SPAN])
+    return [plain[max(0, m.start() - 40):m.end() + 25].replace("\n", " ") for m in re.finditer(r"\(\s*\)", plain)]
 
 
 def html_to_markdown(s):
@@ -529,6 +565,8 @@ def split_pairs(body):
 
 
 def parse_entries(path):
+    if path.lower().endswith(".json"):
+        return parse_entries_json(path), ""
     s = open(path, encoding="utf-8").read()
     raw_cells = re.split(r'<div class="outer-cell', s)[1:]
     entries = []
@@ -550,6 +588,24 @@ def parse_entries(path):
         entries.append(dict(idx=idx, time=parse_time(t.group(1)) if t else None, q=q, href=href, link_text=lt,
                             pairs=pairs, raw_len=len(c)))
     return entries, s
+
+
+def parse_entries_json(path):
+    """Takeout 'My Activity' in JSON format: one record per activity; safeHtmlItem[].html holds the same rendered
+    thread HTML as the HTML export, but the timestamp is exact (ISO 8601, milliseconds) and nothing is scraped."""
+    from urllib.parse import parse_qs, urlparse
+    recs = json.load(open(path, encoding="utf-8"))
+    entries = []
+    for idx, r in enumerate(recs):
+        body = "\n".join(it.get("html", "") for it in r.get("safeHtmlItem", []))
+        href = r.get("titleUrl")
+        q = parse_qs(urlparse(href).query).get("q", [None])[0] if href else None
+        lt = re.sub(r"^Searched for\s+", "", re.sub(r"\s+", " ", r.get("title", "")).strip())
+        t = r.get("time")
+        tm = datetime.fromisoformat(t.replace("Z", "+00:00")) if t else None
+        entries.append(dict(idx=idx, time=tm, q=q, href=href, link_text=lt or None, pairs=split_pairs(body),
+                            raw_len=len(body)))
+    return entries
 
 
 def html_unescape(x):
@@ -630,7 +686,8 @@ def make_thread(primary, merged, key, src_path, src_sha, n_branched, branch=Fals
             ts = (src["time"] or earliest) + timedelta(seconds=j)
             md, n_math = restore_math(html_to_markdown(r_html))
             turns.append(dict(role="user", text=html_to_text_keep_nl(p_html), ts=ts, html_len=len(p_html)))
-            turns.append(dict(role="assistant", text=md, ts=ts + timedelta(seconds=1), html_len=len(r_html), math=n_math))
+            turns.append(dict(role="assistant", text=md, ts=ts + timedelta(seconds=1), html_len=len(r_html), math=n_math,
+                              holes=find_holes(md)))
     title = (turns[0]["text"].split("\n")[0] if turns else key).strip()
     if len(title) > 80:
         title = title[:77].rstrip() + "..."
@@ -644,7 +701,9 @@ def make_thread(primary, merged, key, src_path, src_sha, n_branched, branch=Fals
         snapshots=[dict(entry=s["idx"], time=s["time"], query=s["link_text"], href=s["href"], pairs=len(s["pairs"]),
                         distinct=len(s["distinct"])) for s in snaps],
         n_branched=n_branched, src=os.path.basename(src_path), src_sha=src_sha,
+        ts_approximate=not src_path.lower().endswith(".json"),
         chars=sum(len(t["text"]) for t in turns), math_spans=sum(t.get("math", 0) for t in turns),
+        holes=[h for t in turns for h in t.get("holes", [])], patches_applied=[],
     )
 
 
@@ -685,7 +744,8 @@ def emit_session(th, imported_at):
                   "source": th["src"], "sourceSha256": th["src_sha"], "threadKey": th["key"],
                   "snapshots": [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in s.items()} for s in th["snapshots"]],
                   "duplicatesRemoved": th["dups_removed"], "possiblyTruncatedAt100Pairs": th["capped"],
-                  "timestampsApproximate": True}})
+                  "timestampsApproximate": th["ts_approximate"], "suspectedHoles": th["holes"],
+                  "patchesApplied": th["patches_applied"]}})
     zero_usage = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
                   "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
     for t in th["turns"]:
@@ -745,6 +805,33 @@ def katex_demote(threads):
     return demoted
 
 
+def apply_patches(threads, path):
+    """Manual repairs for tokens Google dropped (see patches.example.json). 'old' must occur exactly once in a turn."""
+    patches = json.load(open(path, encoding="utf-8"))
+    n_ok = n_missed = 0
+    for p in patches:
+        rx = re.compile(p["thread"], re.I)
+        hit = False
+        for th in threads:
+            if not (rx.search(th["title"]) or rx.search(th["key"])):
+                continue
+            for t in th["turns"]:
+                if t["role"] != "assistant" or p["old"] not in t["text"]:
+                    continue
+                k = t["text"].count(p["old"])
+                if k != 1:
+                    print(f"WARNING: patch {p['thread']!r}: 'old' occurs {k}x in one turn -> not applied", file=sys.stderr)
+                    continue
+                t["text"] = t["text"].replace(p["old"], p["new"])
+                th["patches_applied"].append({k: p[k] for k in ("thread", "old", "new") if k in p} | {"note": p.get("note", "")})
+                hit = True
+        n_ok += hit
+        n_missed += not hit
+        if not hit:
+            print(f"WARNING: patch for {p['thread']!r} did not match any turn -> not applied", file=sys.stderr)
+    print(f"patches: {n_ok} applied, {n_missed} not matched ({os.path.basename(path)})")
+
+
 def validate(text):
     lines = text.splitlines()
     first = json.loads(lines[0])
@@ -771,7 +858,9 @@ def validate(text):
 # ----------------------------------------------------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--src", default=DEFAULT_SRC, help="Takeout HTML (default: unpacked/Takeout/My Activity/AI Mode/MyActivity.html)")
+    ap.add_argument("--src", default=DEFAULT_SRC,
+                    help="Takeout 'My Activity/AI Mode' file: .json (preferred, exact timestamps) or .html "
+                         "(default: unpacked/Takeout/My Activity/AI Mode/MyActivity.html)")
     ap.add_argument("--out", default=DEFAULT_OUT, help="folder for dry-run output and manifest.csv (default: ./out)")
     ap.add_argument("--cwd", default=os.getcwd(),
                     help="project folder the sessions should belong to (pi-web groups sessions by it); default: current dir")
@@ -782,6 +871,7 @@ def main():
                     help="also convert 'Searched for' items that have no thread content (skipped by default)")
     ap.add_argument("--dump", action="store_true", help="print the converted Markdown of each selected thread")
     ap.add_argument("--limit", type=int, help="only the first N selected threads (for the pilot)")
+    ap.add_argument("--patches", help="JSON file with manual repairs for tokens Google dropped (see patches.example.json)")
     args = ap.parse_args()
     global TZ, PI_SESSIONS, PI_CWD
     TZ = ZoneInfo(args.tz) if args.tz else datetime.now().astimezone().tzinfo
@@ -805,6 +895,13 @@ def main():
     demoted = katex_demote(sel)
     if demoted is not None:
         print(f"KaTeX validation: {demoted} span(s) demoted to plain text")
+    if args.patches:
+        apply_patches(sel, args.patches)
+    for th in sel:  # holes are reported on the final text
+        for t in th["turns"]:
+            if t["role"] == "assistant":
+                t["holes"] = find_holes(t["text"])
+        th["holes"] = [h for t in th["turns"] for h in t.get("holes", [])]
 
     out_dir = PI_SESSIONS if args.install else os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
@@ -818,13 +915,18 @@ def main():
         if nu != th["n_user"] or na != th["n_assistant"]:
             problems.append("turn count mismatch after validation")
         fn = filename_for(th)
+        if args.install:  # same session id, older file name (e.g. imported from the HTML export: no milliseconds)
+            for old in glob.glob(os.path.join(out_dir, f"*_{th['id']}.jsonl")):
+                if os.path.basename(old) != fn:
+                    os.remove(old)
         with open(os.path.join(out_dir, fn), "w", encoding="utf-8") as f:
             f.write(text)
         total_problems += [(fn, p) for p in problems]
         rows.append(dict(file=fn, id=th["id"], title=th["title"], created=iso_ms(th["created"]), user_turns=nu,
                          assistant_turns=na, chars=th["chars"], snapshots=len(th["snapshots"]),
                          dups_removed=th["dups_removed"], capped_possibly_truncated=th["capped"], math_spans=th["math_spans"],
-                         math_demoted=th.get("math_demoted", ""),
+                         math_demoted=th.get("math_demoted", ""), suspected_holes=len(th["holes"]),
+                         patches=len(th["patches_applied"]),
                          no_response=th["empty"], branch=th["branch"], non_prefix_dups=th["non_prefix"],
                          bytes=len(text.encode()), problems="; ".join(problems)))
         if args.dump:
@@ -845,6 +947,11 @@ def main():
     print(f"output: {out_dir}")
     if SEEN_TZ:
         print(f"time zone: {TZ.key if hasattr(TZ, 'key') else TZ}  (abbreviations in export: {', '.join(sorted(SEEN_TZ))})")
+    holes = [(th["title"], h) for th in sel for h in th["holes"]]
+    if holes:
+        print(f"SUSPECTED HOLES ({len(holes)}) -- '()' left in prose = a token Google dropped (compare with AI Mode in the browser):")
+        for title, h in holes[:40]:
+            print(f"   {title[:40]!r}: ...{h}...")
     print(f"manifest: {manifest_path}")
     for r in rows:
         flags = (" [CAPPED@100]" if r["capped_possibly_truncated"] else "") + (" [no response]" if r["no_response"] else "") \
