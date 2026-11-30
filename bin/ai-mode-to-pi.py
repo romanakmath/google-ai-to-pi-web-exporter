@@ -399,14 +399,36 @@ def _balanced(s):
 
 
 def _restore_display_math(text):
-    """[...] spans that were \\[ ... \\]: whole paragraph -> $$...$$; inline after whitespace/':' when balanced."""
+    """[...] spans that were \\[ ... \\]: whole paragraph -> $$...$$; inline after ':' / ';' / '—' / '**' when balanced.
+    Brackets may nest ('J[u] = ...\\right]' was '\\[J[u] = ...\\right]\\]')."""
     def is_disp(inner):
         return bool(_CMD.search(inner)) and _balanced(inner) and not _prose_words(inner) and "$" not in inner
+
     text = re.sub(r"(?m)^\s*\[(.+)\]\s*$", lambda m: "$$" + m.group(1).strip() + "$$" if is_disp(m.group(1)) else m.group(0), text)
-    # inline display math only right after ': ' / '; ' / '— ' or at the start of a line (an interval like [0, t] is not)
-    text = re.sub(r"(?:(?<=: )|(?<=; )|(?<=\u2014 )|(?<=\*\* )|^)\[([^\n\[]+?)\](?![\w(\[])",
-                  lambda m: "$$" + m.group(1).strip() + "$$" if is_disp(m.group(1)) else m.group(0), text)
-    return text
+    # inline display math only right after ': ' / '; ' / '— ' / '** ' or at the start (an interval like [0, t] is not)
+    out, last = [], 0
+    for m in re.finditer(r"(?:(?<=: )|(?<=; )|(?<=\u2014 )|(?<=\*\* )|^)\[", text):
+        a = m.end() - 1
+        if a < last:
+            continue
+        depth, b = 0, None
+        for i in range(a, len(text)):
+            if text[i] == "[":
+                depth += 1
+            elif text[i] == "]":
+                depth -= 1
+                if depth == 0:
+                    b = i + 1
+                    break
+            elif text[i] == "\n":
+                break
+        if b is None or (b < len(text) and re.match(r"[\w(\[]", text[b])) or not is_disp(text[a + 1:b - 1]):
+            continue
+        out.append(text[last:a])
+        out.append("$$" + text[a + 1:b - 1].strip() + "$$")
+        last = b
+    out.append(text[last:])
+    return "".join(out)
 
 
 def _protect(text, extra=(), mark="\x00"):
@@ -429,11 +451,120 @@ def _unprotect(text, store, mark="\x00"):
     return re.compile(re.escape(mark) + r"(\d+)" + re.escape(mark) + r"\n?").sub(lambda m: store[int(m.group(1))], text)
 
 
+_NOARG_CMDS = {"inf", "sup", "max", "min", "lim", "liminf", "limsup", "argmax", "argmin", "arg", "log", "ln",
+               "exp", "sin", "cos", "tan", "cot", "sec", "csc", "sinh", "cosh", "tanh", "det", "dim", "Pr", "gcd",
+               "deg", "ker", "hom"}
+_TWOARG_CMDS = {"frac", "dfrac", "tfrac", "binom", "dbinom", "tbinom", "underbrace", "overbrace"}
+_TEXT_CMDS = {"text", "mathrm", "mathbf", "textbf", "textit", "textrm", "mathit", "mathsf", "mathtt",
+              "operatorname", "boldsymbol"}
+_REL_IN = re.compile(r"[=<>]|\\(?:le|ge|ne|leq|geq|neq|in|ni|subset|subseteq|approx|equiv|propto)(?![A-Za-z])")
+
+
+def _blank_groups(s):
+    """Blank nested {...} / (...) / [...] groups so that only top-level structure remains."""
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r"\\[{}()\[\]]", "X", s)  # escaped delimiters are not structure
+        s = re.sub(r"\{[^{}]*\}", "G", s)
+        s = re.sub(r"\([^()]*\)", "P", s)
+        s = re.sub(r"\[[^\[\]]*\]", "B", s)
+    return s
+
+
+def _looks_like_set(inner, before=""):
+    top = _blank_groups(inner.strip())
+    if _REL_IN.search(top) or re.search(r"(?<!\\):", top) or re.search(r"\\(?:dots|cdots|ldots)(?![A-Za-z])", top):
+        return True
+    if "," in top:
+        return True  # '{z_1, z_2}', '{1, 2}'
+    return bool(re.search(r"\\(?:in|ni)(?![A-Za-z])\s*$", before.strip()))  # 'x \in {S}'
+
+
+def _restore_braces(s):
+    r"""Google's renderer unescaped \{ \} -> '{' '}'. Inside math a brace group is either an argument (after _, ^,
+    \frac, \text, \mathbb, the second argument of \frac...) or a literal set/event brace that must become \{ \}."""
+    groups, opens, parent = [], [], []
+    for i, ch in enumerate(s):
+        if ch == "{" and (i == 0 or s[i - 1] != "\\"):
+            parent.append(opens[-1] if opens else -1)
+            opens.append(len(groups))
+            groups.append([i, None])
+        elif ch == "}" and opens and (i == 0 or s[i - 1] != "\\"):
+            groups[opens.pop()][1] = i
+    closed_by = {g[1]: gi for gi, g in enumerate(groups) if g[1] is not None}
+
+    def cmd_before(pos):
+        m = re.search(r"\\([A-Za-z]+)$", s[:pos])
+        return m.group(1) if m else None
+
+    def in_text(gi):
+        while gi >= 0:
+            if cmd_before(groups[gi][0]) in _TEXT_CMDS:
+                return True
+            gi = parent[gi]
+        return False
+
+    def is_set(gi):
+        a, b = groups[gi]
+        if b is None or in_text(gi):
+            return False
+        if a > 0:
+            pre = s[a - 1]
+            if pre in "_^":
+                return False  # argument of a sub/superscript
+            cmd = cmd_before(a)
+            if cmd:
+                return cmd in _NOARG_CMDS and _looks_like_set(s[a + 1:b], s[max(0, a - 8):a])  # '\inf{t : ...}'
+            if pre == "}" and a - 1 in closed_by:
+                if cmd_before(groups[closed_by[a - 1]][0]) in _TWOARG_CMDS:
+                    return False  # second argument of \frac etc.
+        return _looks_like_set(s[a + 1:b], s[max(0, a - 8):a])
+
+    for gi in sorted((gi for gi in range(len(groups)) if is_set(gi)), key=lambda g: -groups[g][0]):
+        a, b = groups[gi]
+        s = s[:a] + "\\{" + s[a + 1:b] + "\\}" + s[b + 1:]
+    return s
+
+
+def _restore_semis(s):
+    r"""'\;' lost its backslash -> ';'. Inside an argument list with commas ('p(t, X_t; \tau, Z)') a ';' is literal,
+    elsewhere in math it was a thick space."""
+    out, stack = [], []
+    for i, ch in enumerate(s):
+        if ch in "([{":
+            # brackets of \left[ / \big( etc. delimit a block, not an argument list
+            stack.append(i if not (i > 0 and re.search(r"\\(?:left|right|[Bb]ig[lgr]?|Bigg[lgr]?)$", s[:i])) else -1)
+        elif ch in ")]}" and stack:
+            stack.pop()
+        elif ch == ";" and (i == 0 or s[i - 1] != "\\"):
+            if stack and stack[-1] >= 0 and "," in _blank_groups(s[stack[-1] + 1:i]):
+                out.append(";")  # argument separator
+            else:
+                out.append("\\;")
+            continue
+        out.append(ch)
+    return "".join(out).replace(", \\;", ",\\;")
+
+
+def _fix_left_right(s):
+    r"""'\left(' / '\right)' whose parenthesis Google dropped: '\leftF(' -> '\left(F(', '\right dt' -> '\right) dt'."""
+    s = re.sub(r"\\left(?![A-Za-z])(?![()\[\]|\\.])", r"\\left(", s)
+    s = re.sub(r"\\right(?![A-Za-z])(?![()\[\]|\\.])", r"\\right)", s)
+    return s
+
+
 def _fix_math_inner(m):
     s = m.group(0)
     s = s.replace("*{", "_{")  # '_{...}' that Google rendered as <em> -> '*{...}'
     s = re.sub(r", ,", ",\\,", s)  # '\,' lost its backslash: ', ,' or ',x'
     s = re.sub(r",(?=[A-Za-z])", r"\\,", s)
+    s = re.sub(r" +, +", r" \\, ", s)  # 'u_t^2 , dt': a thin space with spaces around it
+    s = _restore_braces(s)
+    s = _restore_semis(s)
+    s = _fix_left_right(s)
+    if "\\begin" not in s:
+        s = re.sub(r"(?<!\\)&", r"\\&", s)  # '&' in \\text{..}: special in KaTeX outside alignments
     return s
 
 

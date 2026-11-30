@@ -37,10 +37,10 @@ model calls.
   math token that *looks* like a chip — e.g. `[0,1]` inside `\([0,1]\)` — is dropped too and leaves `()` behind.
   The converter lists every such spot as **SUSPECTED HOLES**; repair the ones you care about in
   `manual/patches.json` (see [Patches](#patches-known-holes)). Remains of chips (a stray " ." or "``") are cleaned.
-- A few LaTeX details are already lost in the export (`\;` became `;`, some `\right]`, some `\,`); the converter
-  restores `\,` and `_` where it is unambiguous and validates every span with KaTeX — anything that would render
-  as an error is kept as plain text instead.
-- "Searched for … items without a saved answer (quick searches) are skipped unless you pass `--include-empty`.
+- Google's Markdown renderer has already stripped some LaTeX before the export exists (`\(`, `\[`, `\,`, `\;`,
+  `\{`, `\}`). The converter rebuilds spans and repairs what is unambiguous, then checks every span with KaTeX.
+  Anything KaTeX would show as a red error is kept as plain text. Details: [Math and KaTeX](#math-reconstruction).
+- "Searched for …" items without a saved answer (quick searches) are skipped unless you pass `--include-empty`.
 - Only the **AI Mode** product is supported. "Gemini Apps" chats (gemini.google.com) have a different export layout.
 
 ## Requirements
@@ -183,18 +183,80 @@ message is needed — if you continue an imported thread, Pi adds its current pr
 
 ## Math reconstruction
 
-Google renders the answers as Markdown before exporting, which unescapes `\(`, `\[`, `\,` — the export contains
-plain `(t \ge \tau)` and *no* `$` delimiters at all, while pi‑web renders math only through remark‑math/KaTeX
-(`$…$`, `$$…$$`). The converter rebuilds the spans:
+pi‑web does not render `\(…\)` or `\[…\]`. It only renders `$…$` and `$$…$$`, and only through
+[remark‑math](https://github.com/remarkjs/remark-math) + [KaTeX](https://katex.org/) 0.16.47 (the version
+`bin/setup.sh` installs, the same one pi‑web bundles). Two different failures get mixed together when math looks
+wrong. Only the second one is a KaTeX limitation.
 
-- a balanced `(...)` is math when it contains LaTeX commands / sub‑ or superscripts / relations / function
-  application and no prose words (acronyms, dates and versions are not math);
-- bare single letters and short numbers count as math only inside a paragraph that already has math;
-- bracketed lines that balance and contain LaTeX were display math → `$$…$$`;
-- `_{…}` subscripts that Google turned into emphasis, and lost `\,` thin spaces, are restored;
-- `$` amounts in the text are escaped so remark‑math cannot pair them up;
-- prose that a removed citation chip wrapped into a `<code>` span is unwrapped, and chip remains (" ." / "``") removed;
-- every span is rendered with KaTeX (same version as pi‑web); failing spans are demoted to plain text.
+### 1. Google destroyed the source before KaTeX ever sees it
+
+The model writes LaTeX. Google then renders the answer as Markdown and exports that HTML. Markdown unescaping
+removes the backslash from `\(`, `\[`, `\,`, `\;`, `\{` and `\}`. The Takeout file therefore has **no math
+delimiters**. KaTeX cannot recover a character that is no longer in the file; the converter has to infer it.
+
+We do **not** always know where a math span starts and ends. In a typical export only a handful of spans still
+contain `\(` / `\)` (they survived only because they were inside a `<code>` element, which Markdown does not
+unescape). Everywhere else the boundary is guessed:
+
+- a balanced `(...)` is math when it contains LaTeX commands, sub‑ or superscripts, relations or function
+  application, and no prose words (acronyms, dates and versions are not math);
+- a bare letter or a short number counts as math only inside a paragraph that already has math;
+- a balanced `[...]` after `: ` / `; ` / ` — ` / `** `, or a whole line of `[...]`, that contains LaTeX was display
+  math → `$$…$$`. Brackets may nest (`J[u] = …`), so this is a scan, not a regex;
+- `$` amounts in the prose are escaped so remark‑math cannot pair them with a real delimiter.
+
+Inside a span we already decided is math, a few stripped commands are put back. The same characters in prose are
+left alone — a semicolon in a sentence is not spacing.
+
+| What the model wrote | What the export contains | What we write | Why KaTeX cares |
+|---|---|---|---|
+| `\(t \ge \tau\)` | `(t \ge \tau)` | `$t \ge \tau$` | without `$`, remark‑math never calls KaTeX |
+| `\[J(u) = \ldots\]` | `[J(u) = …]` | `$$J(u) = \ldots$$` | same, for display math |
+| `\inf\{t : A_t = 1\}` | `\inf{t : A_t = 1}` | `\inf\{t : A_t = 1\}` | `{…}` after `\inf` is an *invisible argument*, so the set braces vanish on screen |
+| `x \in \{1, 2\}` | `x \in {1, 2}` | `x \in \{1, 2\}` | same |
+| `a \; b` | `a ; b` | `a \; b` | a bare `;` is not a space |
+| `u_t^2 \, dt` | `u_t^2 , dt` | `u_t^2 \, dt` | `\,` is the spacing command whose backslash Markdown strips |
+| `\left(F(\ldots)\right)` | `\leftF(\ldots)\right` | `\left(F(\ldots)\right)` | KaTeX requires a delimiter immediately after `\left` / `\right` |
+
+Brace rule, in short: a `{...}` after `_`, `^`, `\frac`, `\text`, `\mathbb`, … is an argument and stays. A
+`{...}` after `\in`, `=`, `\sup`, `\inf`, at the start of the span, or nested inside `_{...}`, becomes `\{...\}`
+when it looks like a set (a relation, a `:`, `\dots`, or a comma list). A `;` stays literal only inside an
+argument list that already has a comma (`p(t, x; \tau, Z)`); every other `;` in math was `\;`.
+
+Also restored: `_{…}` subscripts that Google turned into emphasis, and prose that a removed citation chip had
+wrapped in a `<code>` span. Chip remains (a stray " ." or "``") are removed.
+
+### 2. What KaTeX itself rejects
+
+KaTeX is not LaTeX. It implements a [documented subset](https://katex.org/docs/supported.html). A span it cannot
+parse is not shown as source — pi‑web draws a **red error box** for that span and the rest of the message still
+renders. The converter therefore renders every candidate with the same KaTeX 0.16.47 (`bin/katex-check.js`) and,
+if KaTeX throws, **demotes that span to plain text**. You see the source instead of a red box. The dry‑run log
+prints each one as `demoted (KaTeX error):`. If KaTeX is not installed, math is imported unvalidated — run
+`bin/setup.sh`.
+
+Things that throw, and what we do:
+
+- `\left` without `\right`, or `\right` not followed by a delimiter. Dropped parentheses are reinserted (see the
+  table). A span that is still unbalanced after that is demoted.
+- `&` used as the word "and", including inside `\text{A & B}`. In KaTeX `&` is an alignment column separator
+  unless it is written `\&`. We escape it when the span is not a `\begin{...}` alignment.
+- a command from a package KaTeX does not implement, or a span whose boundary we guessed wrong (prose pulled in,
+  or a bracket that was never display math). Those stay demoted; the log names them so they can be patched.
+
+On the Takeout this repository was tested against, the repairs above bring the demotion count to **0**.
+
+### Still not recoverable
+
+These are gone from the export. KaTeX cannot invent them, and neither does the converter:
+
+- a citation chip that was also math, such as `[0,1]` inside `\([0,1]\)`. Google deletes the chip and leaves
+  `()`. The dry run lists every such spot as **SUSPECTED HOLES**; put the token back by hand in `patches.json`.
+- a comma the model typed, versus a lost `\,`. We restore `\,` where a thin space usually sits (`u^2 , dt`,
+  `,x`). We never invent `\cdot`: that is a word command, so Markdown would not have stripped it — if the export
+  says `,`, it was not `\cdot`.
+- which delimiter a dropped `\right` used. We assume `(` / `)`.
+- turns past Google's 100‑pair cap.
 
 ## For maintainers: what the Takeout HTML looks like
 
